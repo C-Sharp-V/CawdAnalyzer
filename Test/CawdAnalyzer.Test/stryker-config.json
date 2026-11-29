@@ -1,0 +1,18 @@
+{
+    "stryker-config": {
+        "test-runner": "mtp",
+        "mutate": [
+            "**/*.cs",
+            // The code that starts the compiler on Windows is not mutated: the tests cannot observe what it starts,
+            // and a mutant can make the shell look for a missing file and show a dialog box.
+            "!**/CompilerLifeCycle.Start.cs",
+            "!**/CompilerLifeCycle.Platform.cs",
+            "!**/CompilerLifeCycle.Windows.cs",
+            "!**/NativeMethods.cs"
+        ],
+        "ignore-methods": [
+            "ConfigureAwait", // Ignores all ConfigureAwait
+            "Debug.Assert"  // Ignores assertions
+        ]
+    }
+}
