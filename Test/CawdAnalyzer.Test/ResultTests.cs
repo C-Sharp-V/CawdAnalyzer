@@ -125,8 +125,44 @@ internal sealed class ResultTests
         Assert.That(Sample.GetTexts(Project.Call(Sample.SourceText, Sample.OtherProjectPath)), Is.EqualTo([OtherWord]));
     }
 
+    // The errors of the verified project are removed, and the diagnostics of the result are not reported.
+    [Test]
+    public async Task TestUnsupported()
+    {
+        const string EditedText = $"{Sample.SourceText}// Comment.\n";
+
+        TestSession Project = new();
+
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word)), Sample.OtherProjectPath).ConfigureAwait(false);
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
+        bool IsVerified = await Project.VerifyAsync(EditedText, Sample.CreateResult(CreateDiagnostic(OtherWord)) with { Status = VerificationStatus.Unsupported }).ConfigureAwait(false);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(IsVerified, Is.True);
+        Assert.That(Project.Call(EditedText), Is.Empty);
+        Assert.That(Sample.GetTexts(Project.Call(Sample.SourceText, Sample.OtherProjectPath)), Is.EqualTo([Word]));
+    }
+
+    // The errors of the project are removed, and are not reported again if the user undoes the change.
+    [Test]
+    public async Task TestTooLarge()
+    {
+        TestSession Project = new();
+        string LargeText = $"{Sample.SourceText}// {new string('x', Constants.PipeSize)}\n";
+
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word)), Sample.OtherProjectPath).ConfigureAwait(false);
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
+        _ = Project.Call(LargeText);
+        bool IsIdle = Project.WaitForState(SessionState.Idle);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(IsIdle, Is.True);
+        Assert.That(Project.Call(LargeText), Is.Empty);
+        Assert.That(Project.Call(Sample.SourceText), Is.Empty);
+        Assert.That(Sample.GetTexts(Project.Call(Sample.SourceText, Sample.OtherProjectPath)), Is.EqualTo([Word]));
+    }
+
     [TestCase(VerificationStatus.Failed)]
-    [TestCase(VerificationStatus.Unsupported)]
     [TestCase(VerificationStatus.InvalidCodeBase)]
     [TestCase((VerificationStatus)99)]
     public async Task TestDiscardedStatus(VerificationStatus status)

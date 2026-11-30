@@ -106,7 +106,7 @@ The initial values of the timeouts are as follows. The implementation can change
 | Cancellation (WaitingForReceived) | 10 seconds |
 | WaitingForVerification | 10 times the value of `BusyInterval`, see below. |
 
-In this document, an error is a diagnostic of the verification result with the `Error` or `Warning` severity, and a location in the C# source (see [Reporting](#reporting)). When a verification ends with the `Verified` or `VerificationErrors` status, all previous errors of the verified project are removed; the errors of other projects are kept. Then the locations of new errors are matched with existing text (see [Matching Locations](#matching-locations)). If the code has changed at the location since verification started, the error is not reported. If the error is reported, and later the text is modified, the error is removed, in the states specified below.
+In this document, an error is a diagnostic of the verification result with the `Error` or `Warning` severity, and a location in the C# source (see [Reporting](#reporting)). When a verification ends with the `Verified` or `VerificationErrors` status, all previous errors of the verified project are removed; the errors of other projects are kept. They are also removed, and there are no new errors, if the verification ends with the `Unsupported` status, or if the code base is too large to be verified (see [Starting a Verification](#starting-a-verification)): no verification can refresh these errors until the user changes the code. Otherwise, the locations of new errors are matched with existing text (see [Matching Locations](#matching-locations)). If the code has changed at the location since verification started, the error is not reported. If the error is reported, and later the text is modified, the error is removed, in the states specified below.
 
 This can be represented as a state machine, with the following states:
 + Idle
@@ -130,7 +130,7 @@ WaitingForReceived: stay WaitingForReceived until a notification is sent from th
 
 WaitingForVerification: stay WaitingForVerification until a notification other than `Busy` is sent from the CAWD compiler, or a timeout occurs. The timeout is 10 times the value of `BusyInterval` (from the CAWD interface), counted from entering WaitingForVerification and restarted at each `Busy` notification. If the notification is `Ready` go to GotResult, if it is neither `Busy` nor `Ready` go to Stop, and if a timeout occurs go to Idle. If the pipe is closed by the compiler, or reading it fails, go to Idle.
 
-GotResult: read the result (see [Receiving the Result](#receiving-the-result)), check whether the verification was completed (the `Status` of the result is `Verified` or `VerificationErrors`) and the result matches the current project. In this case, keep and store errors for text that didn't change. Otherwise discard the result. Then disconnect the pipe and go to Idle.
+GotResult: read the result (see [Receiving the Result](#receiving-the-result)), check whether the verification was completed (the `Status` of the result is `Verified` or `VerificationErrors`) and the result matches the current project. In this case, keep and store errors for text that didn't change. If the `Status` is `Unsupported` and the result matches the current project, remove the errors of the project. Otherwise discard the result. Then disconnect the pipe and go to Idle.
 
 Stop: remove all errors, of all projects. The analyzer never leaves this state, and does no verification until it is loaded again. In this version, the user is not informed.
 
@@ -180,7 +180,7 @@ It then makes the following calls to the CAWD interface:
 + `IsCompilerRunning`, to check whether the compiler is running.
 + `StartCompiler`, if `IsCompilerRunning` returned `false`, with the path of the compiler and its options (see [Opening a Pipe](#opening-a-pipe)).
 
-If the length of the bytes to send, which form the complete frame of the request, exceeds `PipeSize`, the verification is not started: the errors already stored are kept, nothing is reported, and the state becomes Idle or Active, as specified in [Verification Life Cycle](#verification-life-cycle). This limitation will be removed in a future version.
+If the length of the bytes to send, which form the complete frame of the request, exceeds `PipeSize`, the verification is not started: the errors of the project are removed, nothing is reported, and the state becomes Idle or Active, as specified in [Verification Life Cycle](#verification-life-cycle). This limitation will be removed in a future version.
 
 The code base is filled as the builder does (see the [CAWD builder Code Base section][cawd-builder-code-base-spec]), with the following differences:
 + `TriggerFilePath` is set as specified above.
@@ -243,9 +243,9 @@ The result is discarded if:
 + The pipe is closed before the frame is complete, or reading it fails.
 + `TryGetFrameLength` returns `false`, or `ToVerificationResult` throws `InvalidDataException`.
 + The result doesn't match the current project. It matches if its `CompilationId` is the compilation ID that was sent, and the verified project is still the last project for which there was activity.
-+ The `Status` is neither `Verified` nor `VerificationErrors`. This includes a value that the analyzer doesn't know, such as a value added by a later minor version of the CAWD interface.
++ The `Status` is neither `Verified`, `VerificationErrors` nor `Unsupported`. This includes a value that the analyzer doesn't know, such as a value added by a later minor version of the CAWD interface.
 
-When a result is discarded, the errors already stored are kept. In all cases, the analyzer then disconnects the pipe and goes to Idle or Active, as specified in [Verification Life Cycle](#verification-life-cycle).
+When a result is discarded, the errors already stored are kept. When the `Status` is `Unsupported`, the errors of the project are removed, and the diagnostics of the result are ignored. In all cases, the analyzer then disconnects the pipe and goes to Idle or Active, as specified in [Verification Life Cycle](#verification-life-cycle).
 
 ### Matching Locations
 

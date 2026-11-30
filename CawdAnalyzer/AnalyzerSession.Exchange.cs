@@ -107,8 +107,13 @@ internal sealed partial class AnalyzerSession
     {
         VerificationResult Result = ReadResult(connection);
 
-        if (Result.CompilationId == request.CompilationId && Result.Status is VerificationStatus.Verified or VerificationStatus.VerificationErrors)
+        if (Result.CompilationId != request.CompilationId)
+            return;
+
+        if (Result.Status is VerificationStatus.Verified or VerificationStatus.VerificationErrors)
             StoreErrors(request, ErrorFactory.Create(Result, request.Trees));
+        else if (Result.Status == VerificationStatus.Unsupported)
+            StoreErrors(request, []);
     }
 
     // A result that can't be read is replaced with an empty result, which has no valid compilation ID.

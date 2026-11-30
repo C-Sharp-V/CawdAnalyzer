@@ -90,7 +90,10 @@ internal sealed partial class AnalyzerSession
 
         // In this version, code bases that don't fit in a pipe are not verified.
         if (Request.Frame.Length > Constants.PipeSize)
+        {
+            RemoveErrors(Request.Key);
             return SessionState.Idle;
+        }
 
         if (!host.IsCompilerRunning())
             host.StartCompiler(Request.Settings);
@@ -118,6 +121,12 @@ internal sealed partial class AnalyzerSession
         lock (Lock)
             if (ReferenceEquals(LastInput, input))
                 LastInput = null;
+    }
+
+    private void RemoveErrors(ProjectKey key)
+    {
+        lock (Lock)
+            EntryTable[key].Errors = [];
     }
 
     private void EnterState(SessionState state)
