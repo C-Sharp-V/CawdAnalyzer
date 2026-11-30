@@ -125,7 +125,7 @@ internal sealed class ResultTests
         Assert.That(Sample.GetTexts(Project.Call(Sample.SourceText, Sample.OtherProjectPath)), Is.EqualTo([OtherWord]));
     }
 
-    // The errors of the verified project are removed, and the diagnostics of the result are not reported.
+    // The unsupported features replace the errors of the verified project.
     [Test]
     public async Task TestUnsupported()
     {
@@ -139,8 +139,24 @@ internal sealed class ResultTests
 
         using IDisposable Scope = Assert.EnterMultipleScope();
         Assert.That(IsVerified, Is.True);
-        Assert.That(Project.Call(EditedText), Is.Empty);
+        Assert.That(Sample.GetTexts(Project.Call(EditedText)), Is.EqualTo([OtherWord]));
         Assert.That(Sample.GetTexts(Project.Call(Sample.SourceText, Sample.OtherProjectPath)), Is.EqualTo([Word]));
+    }
+
+    // The errors of the verified project are removed, even if the result doesn't list the unsupported features.
+    [Test]
+    public async Task TestUnsupportedNotListed()
+    {
+        const string EditedText = $"{Sample.SourceText}// Comment.\n";
+
+        TestSession Project = new();
+
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
+        bool IsVerified = await Project.VerifyAsync(EditedText, VerificationResult.Empty with { Status = VerificationStatus.Unsupported }).ConfigureAwait(false);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(IsVerified, Is.True);
+        Assert.That(Project.Call(EditedText), Is.Empty);
     }
 
     // The errors of the project are removed, and are not reported again if the user undoes the change.
