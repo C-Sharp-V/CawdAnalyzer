@@ -2,6 +2,9 @@ namespace CSharpV.Cawd.Analyzer.Test;
 
 using System;
 using System.IO.Pipes;
+using System.Linq;
+using System.Threading.Tasks;
+using CSharpV.Cawd.Interface;
 using NUnit.Framework;
 
 [TestFixture]
@@ -58,7 +61,77 @@ internal sealed class PipeConnectionTests
 
         Server.Dispose();
 
-        Assert.That(Connection?.TryWrite([1]), Is.False);
+        Assert.That(Connection?.Write([1], CheckInterval, () => false), Is.EqualTo(TransferOutcome.Closed));
+    }
+
+    // The server doesn't read: the bytes that don't fit in the buffer of the pipe can't be written.
+    [Test]
+    public void TestWriteExpired()
+    {
+        string Name = CreateName();
+        using NamedPipeServerStream Server = CreateServer(Name);
+        using PipeConnection? Connection = PipeConnection.TryOpen(Name);
+
+        Assert.That(Connection?.Write(new byte[Constants.PipeSize * 3], CheckInterval, () => true), Is.EqualTo(TransferOutcome.Expired));
+    }
+
+    // The bytes are written in several blocks, as the server reads them.
+    [Test]
+    public async Task TestWriteInBlocks()
+    {
+        string Name = CreateName();
+        byte[] Buffer = [.. Enumerable.Range(0, Constants.PipeSize * 3).Select(p => (byte)p)];
+        byte[] Received = new byte[Buffer.Length];
+        using NamedPipeServerStream Server = CreateServer(Name);
+        using PipeConnection? Connection = PipeConnection.TryOpen(Name);
+
+        await Server.WaitForConnectionAsync().ConfigureAwait(false);
+        Task ReadTask = Server.ReadExactlyAsync(Received).AsTask();
+        TransferOutcome? Outcome = Connection?.Write(Buffer, CheckInterval, () => false);
+        await ReadTask.WaitAsync(Sample.WaitTimeout).ConfigureAwait(false);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(Outcome, Is.EqualTo(TransferOutcome.Complete));
+        Assert.That(Received, Is.EqualTo(Buffer));
+    }
+
+    [Test]
+    public void TestReadPartFromClosedPipe()
+    {
+        string Name = CreateName();
+        NamedPipeServerStream Server = CreateServer(Name);
+        using PipeConnection? Connection = PipeConnection.TryOpen(Name);
+        int ReadCount = -1;
+
+        Server.Dispose();
+        TransferOutcome? Outcome = Connection?.ReadPart(new byte[4], 0, 4, CheckInterval, () => false, out ReadCount);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(Outcome, Is.EqualTo(TransferOutcome.Closed));
+        Assert.That(ReadCount, Is.Zero);
+    }
+
+    // A part is complete as soon as some bytes are read, and they are stored at the offset.
+    [Test]
+    public async Task TestReadPart()
+    {
+        string Name = CreateName();
+        byte[] Buffer = new byte[6];
+        byte[] Sent = [1, 2];
+        using NamedPipeServerStream Server = CreateServer(Name);
+        using PipeConnection? Connection = PipeConnection.TryOpen(Name);
+        int ReadCount = 0;
+
+        // The pipe has no buffer: the write is complete only once the client reads.
+        await Server.WaitForConnectionAsync().ConfigureAwait(false);
+        Task WriteTask = Server.WriteAsync(Sent).AsTask();
+        TransferOutcome? Outcome = Connection?.ReadPart(Buffer, 2, 4, CheckInterval, () => false, out ReadCount);
+        await WriteTask.WaitAsync(Sample.WaitTimeout).ConfigureAwait(false);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(Outcome, Is.EqualTo(TransferOutcome.Complete));
+        Assert.That(ReadCount, Is.EqualTo(2));
+        Assert.That(Buffer, Is.EqualTo([0, 0, 1, 2, 0, 0]));
     }
 
     [Test]
@@ -70,7 +143,7 @@ internal sealed class PipeConnectionTests
 
         Server.Dispose();
 
-        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(ReadOutcome.Closed));
+        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(TransferOutcome.Closed));
     }
 
     [Test]
@@ -82,7 +155,7 @@ internal sealed class PipeConnectionTests
 
         Connection?.Dispose();
 
-        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(ReadOutcome.Closed));
+        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(TransferOutcome.Closed));
     }
 
     [Test]
@@ -98,7 +171,7 @@ internal sealed class PipeConnectionTests
             return false;
         }
 
-        Assert.That(Connection?.Read(new byte[1], CheckInterval, DisposeConnection), Is.EqualTo(ReadOutcome.Closed));
+        Assert.That(Connection?.Read(new byte[1], CheckInterval, DisposeConnection), Is.EqualTo(TransferOutcome.Closed));
     }
 
     // An exception that is not a failure of the pipe is not hidden.
@@ -119,7 +192,7 @@ internal sealed class PipeConnectionTests
         using NamedPipeServerStream Server = CreateServer(Name);
         using PipeConnection? Connection = PipeConnection.TryOpen(Name);
 
-        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => true), Is.EqualTo(ReadOutcome.Expired));
+        Assert.That(Connection?.Read(new byte[1], CheckInterval, () => true), Is.EqualTo(TransferOutcome.Expired));
     }
 
     // The bytes arrive in several parts.
@@ -141,10 +214,10 @@ internal sealed class PipeConnectionTests
             return false;
         }
 
-        ReadOutcome? Outcome = Connection?.Read(Buffer, CheckInterval, WriteNext);
+        TransferOutcome? Outcome = Connection?.Read(Buffer, CheckInterval, WriteNext);
 
         using IDisposable Scope = Assert.EnterMultipleScope();
-        Assert.That(Outcome, Is.EqualTo(ReadOutcome.Complete));
+        Assert.That(Outcome, Is.EqualTo(TransferOutcome.Complete));
         Assert.That(Buffer, Is.EqualTo([1, 2, 3, 4]));
     }
 

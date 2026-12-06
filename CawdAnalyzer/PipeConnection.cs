@@ -4,6 +4,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Threading.Tasks;
+using CSharpV.Cawd.Interface;
 
 /// <summary>
 /// Represents the client end of a pipe of the CAWD compiler.
@@ -41,20 +42,35 @@ internal sealed class PipeConnection : IDisposable
     }
 
     /// <summary>
-    /// Writes bytes to the pipe.
+    /// Writes bytes to the pipe, in blocks of at most <see cref="Constants.PipeSize"/> bytes. After a write that expired, the connection can only be disposed.
     /// </summary>
     /// <param name="buffer">The bytes to write.</param>
-    /// <returns><see langword="true"/> if the bytes were written; otherwise, <see langword="false"/>.</returns>
-    public bool TryWrite(byte[] buffer)
+    /// <param name="checkInterval">The interval between two checks of <paramref name="isExpired"/>.</param>
+    /// <param name="isExpired">The function that checks whether to abandon the write.</param>
+    /// <returns>The outcome of the write.</returns>
+    public TransferOutcome Write(byte[] buffer, TimeSpan checkInterval, Func<bool> isExpired)
     {
+        int Offset = 0;
+
         try
         {
-            Pipe.Write(buffer, 0, buffer.Length);
-            return true;
+            while (Offset < buffer.Length)
+            {
+                int Count = Math.Min(buffer.Length - Offset, Constants.PipeSize);
+                Task WriteTask = Pipe.WriteAsync(buffer, Offset, Count);
+
+                if (!WaitForCompletion(WriteTask, checkInterval, isExpired))
+                    return TransferOutcome.Expired;
+
+                WriteTask.GetAwaiter().GetResult();
+                Offset += Count;
+            }
+
+            return TransferOutcome.Complete;
         }
         catch (Exception args) when (IsPipeFailure(args))
         {
-            return false;
+            return TransferOutcome.Closed;
         }
     }
 
@@ -64,39 +80,67 @@ internal sealed class PipeConnection : IDisposable
     /// <param name="buffer">The buffer to fill.</param>
     /// <param name="checkInterval">The interval between two checks of <paramref name="isExpired"/>.</param>
     /// <param name="isExpired">The function that checks whether to abandon the read.</param>
-    public ReadOutcome Read(byte[] buffer, TimeSpan checkInterval, Func<bool> isExpired)
+    /// <returns>The outcome of the read.</returns>
+    public TransferOutcome Read(byte[] buffer, TimeSpan checkInterval, Func<bool> isExpired)
     {
         int Offset = 0;
 
+        while (Offset < buffer.Length)
+        {
+            TransferOutcome Outcome = ReadPart(buffer, Offset, buffer.Length - Offset, checkInterval, isExpired, out int ReadCount);
+
+            if (Outcome != TransferOutcome.Complete)
+                return Outcome;
+
+            Offset += ReadCount;
+        }
+
+        return TransferOutcome.Complete;
+    }
+
+    /// <summary>
+    /// Reads the bytes that are available in the pipe, waiting until there is at least one. After a read that expired, the connection can only be disposed.
+    /// </summary>
+    /// <param name="buffer">The buffer to fill.</param>
+    /// <param name="offset">The position in <paramref name="buffer"/> of the first byte to read.</param>
+    /// <param name="count">The maximum number of bytes to read, at least one.</param>
+    /// <param name="checkInterval">The interval between two checks of <paramref name="isExpired"/>.</param>
+    /// <param name="isExpired">The function that checks whether to abandon the read.</param>
+    /// <param name="readCount">The number of bytes read when the method returns <see cref="TransferOutcome.Complete"/>; otherwise, 0.</param>
+    /// <returns>The outcome of the read.</returns>
+    public TransferOutcome ReadPart(byte[] buffer, int offset, int count, TimeSpan checkInterval, Func<bool> isExpired, out int readCount)
+    {
+        readCount = 0;
+
         try
         {
-            while (Offset < buffer.Length)
-            {
-                Task<int> ReadTask = Pipe.ReadAsync(buffer, Offset, buffer.Length - Offset);
+            Task<int> ReadTask = Pipe.ReadAsync(buffer, offset, count);
 
-                while (Task.WaitAny([ReadTask], checkInterval) < 0)
-                    if (isExpired())
-                        return ReadOutcome.Expired;
+            if (!WaitForCompletion(ReadTask, checkInterval, isExpired))
+                return TransferOutcome.Expired;
 
-                int Count = ReadTask.GetAwaiter().GetResult();
+            readCount = ReadTask.GetAwaiter().GetResult();
 
-                if (Count == 0)
-                    return ReadOutcome.Closed;
-
-                Offset += Count;
-            }
-
-            return ReadOutcome.Complete;
+            return readCount > 0 ? TransferOutcome.Complete : TransferOutcome.Closed;
         }
         catch (Exception args) when (IsPipeFailure(args))
         {
-            return ReadOutcome.Closed;
+            return TransferOutcome.Closed;
         }
     }
 
     /// <inheritdoc/>
     public void Dispose()
         => Pipe.Dispose();
+
+    private static bool WaitForCompletion(Task task, TimeSpan checkInterval, Func<bool> isExpired)
+    {
+        while (Task.WaitAny([task], checkInterval) < 0)
+            if (isExpired())
+                return false;
+
+        return true;
+    }
 
     private static bool IsPipeFailure(Exception exception)
         => exception is IOException or ObjectDisposedException or OperationCanceledException;

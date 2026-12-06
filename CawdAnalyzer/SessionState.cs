@@ -21,9 +21,14 @@ internal enum SessionState
     Inactive,
 
     /// <summary>
-    /// Looking for a pipe and sending the request.
+    /// Looking for a pipe.
     /// </summary>
     LookingForPipe,
+
+    /// <summary>
+    /// Sending the request, in blocks.
+    /// </summary>
+    SendingRequest,
 
     /// <summary>
     /// Waiting until the compiler acknowledges the request.
@@ -36,7 +41,12 @@ internal enum SessionState
     WaitingForVerification,
 
     /// <summary>
-    /// Reading the result.
+    /// Receiving the result, in parts.
+    /// </summary>
+    ReceivingResult,
+
+    /// <summary>
+    /// Storing the errors of the result.
     /// </summary>
     GotResult,
 

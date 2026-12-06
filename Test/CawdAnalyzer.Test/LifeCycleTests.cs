@@ -18,6 +18,8 @@ internal sealed class LifeCycleTests
 {
     private const string EditedText = $"{Sample.SourceText}// Comment.\n";
 
+    private static readonly string LargeText = $"{Sample.SourceText}{Sample.CreateText(Constants.PipeSize * 3)}\n";
+
     [Test]
     public void TestStartingState()
     {
@@ -184,28 +186,43 @@ internal sealed class LifeCycleTests
         }
     }
 
-    // The frame of the request fills the pipe exactly.
+    // The request doesn't fit in the buffer of the pipe, and is sent in several blocks.
+    [Test]
+    public async Task TestLargeRequest()
+    {
+        TestSession Project = new();
+        FakeCompiler Compiler = Project.StartCompiler(FakeCompiler.Answer(Sample.CreateResult()));
+
+        await using (Compiler.ConfigureAwait(false))
+        {
+            _ = Project.Call(LargeText);
+            bool IsVerified = Sample.WaitFor(() => Compiler.IsDisconnected) && Project.WaitForState(SessionState.Idle);
+            CodeBase Sent = Serializer.DeserializeCodeBase(Compiler.Request.Data);
+
+            using IDisposable Scope = Assert.EnterMultipleScope();
+            Assert.That(Sample.GetFrameLength(LargeText), Is.GreaterThan(Constants.PipeSize * 3));
+            Assert.That(IsVerified, Is.True);
+            Assert.That(Sent.Projects.Single().SourceFiles.Single().Text, Is.EqualTo(LargeText));
+        }
+    }
+
+    // The frame of the request has the maximum size.
     [Test]
     public async Task TestRequestAtMaximumSize()
     {
-        TestSession Project = new();
-        string Text = Sample.CreateText(Constants.PipeSize / 2);
-        int MissingLength = Constants.PipeSize - Sample.GetFrameLength(Text);
-        Text = Sample.CreateText((Constants.PipeSize / 2) + MissingLength);
+        TestSession Project = new(new TestCompilerHost { MaxFrameSize = Sample.GetFrameLength(Sample.SourceText) });
 
-        bool IsVerified = await Project.VerifyAsync(Text, Sample.CreateResult()).ConfigureAwait(false);
+        bool IsVerified = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult()).ConfigureAwait(false);
 
-        using IDisposable Scope = Assert.EnterMultipleScope();
-        Assert.That(Sample.GetFrameLength(Text), Is.EqualTo(Constants.PipeSize));
         Assert.That(IsVerified, Is.True);
     }
 
     [Test]
     public void TestRequestTooLarge()
     {
-        TestSession Project = new();
+        TestSession Project = new(new TestCompilerHost { MaxFrameSize = Sample.GetFrameLength(Sample.SourceText) - 1 });
 
-        _ = Project.Call($"{Sample.SourceText}// {new string('x', Constants.PipeSize)}\n");
+        _ = Project.Call(Sample.SourceText);
         bool IsIdle = Project.WaitForState(SessionState.Idle);
 
         using IDisposable Scope = Assert.EnterMultipleScope();
@@ -229,6 +246,11 @@ internal sealed class LifeCycleTests
             await FakeCompiler.WriteNotificationAsync(pipe, Notification.Received).ConfigureAwait(false);
             await FakeCompiler.WriteCodeAsync(pipe, code).ConfigureAwait(false);
         }, SessionState.Stop).ConfigureAwait(false);
+
+    // A compiler of version 1.0 closes the pipe when a request is larger than the buffer of the pipe.
+    [Test]
+    public async Task TestClosedInSendingRequest()
+        => await CheckStateAsync(new TestSession(), (pipe, _) => pipe.DisposeAsync().AsTask(), SessionState.Idle, LargeText, isDataRead: false).ConfigureAwait(false);
 
     [Test]
     public async Task TestClosedInWaitingForReceived()
@@ -295,6 +317,35 @@ internal sealed class LifeCycleTests
             Assert.That(StateWithoutActivity, Is.EqualTo(SessionState.WaitingForReceived));
             Assert.That(IsDisconnected, Is.True);
             Assert.That(IsActive, Is.True);
+        }
+    }
+
+    // The compiler doesn't read the request: without activity there is no timeout, and the request is canceled only once the user is active.
+    [Test]
+    public async Task TestCancellationInSendingRequest()
+    {
+        TestSession Project = new(new TestCompilerHost { InactivityTimeout = TimeSpan.FromSeconds(1) });
+        TaskCompletionSource Canceled = new();
+
+        // The compiler waits for the disconnection only once the request is canceled, since waiting reads the rest of the request.
+        FakeCompiler Compiler = Project.StartCompiler((_, _) => Canceled.Task, isDataRead: false);
+
+        await using (Compiler.ConfigureAwait(false))
+        {
+            _ = Project.Call(LargeText);
+            _ = Project.WaitForState(SessionState.SendingRequest);
+            Thread.Sleep(Project.Host.CancellationTimeout * 2);
+            SessionState StateWithoutActivity = Project.Session.State;
+
+            _ = Project.Call(EditedText);
+            bool IsActive = Project.WaitForState(SessionState.Active);
+            Canceled.SetResult();
+            bool IsDisconnected = Sample.WaitFor(() => Compiler.IsDisconnected);
+
+            using IDisposable Scope = Assert.EnterMultipleScope();
+            Assert.That(StateWithoutActivity, Is.EqualTo(SessionState.SendingRequest));
+            Assert.That(IsActive, Is.True);
+            Assert.That(IsDisconnected, Is.True);
         }
     }
 
@@ -401,9 +452,9 @@ internal sealed class LifeCycleTests
         => await CheckStateAsync(new TestSession(), script, expected).ConfigureAwait(false);
 
     // Checks the state after the pipe is closed on either side.
-    private static async Task CheckStateAsync(TestSession project, Func<Stream, BufferBlock, Task> script, SessionState expected, string text = Sample.SourceText)
+    private static async Task CheckStateAsync(TestSession project, Func<Stream, BufferBlock, Task> script, SessionState expected, string text = Sample.SourceText, bool isDataRead = true)
     {
-        FakeCompiler Compiler = project.StartCompiler(script);
+        FakeCompiler Compiler = project.StartCompiler(script, isDataRead);
 
         await using (Compiler.ConfigureAwait(false))
         {

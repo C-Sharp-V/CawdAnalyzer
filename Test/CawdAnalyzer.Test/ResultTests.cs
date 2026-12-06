@@ -163,8 +163,9 @@ internal sealed class ResultTests
     [Test]
     public async Task TestTooLarge()
     {
-        TestSession Project = new();
-        string LargeText = $"{Sample.SourceText}// {new string('x', Constants.PipeSize)}\n";
+        const string LargeText = $"{Sample.SourceText}// Comment.\n";
+
+        TestSession Project = new(new TestCompilerHost { MaxFrameSize = Sample.GetFrameLength(Sample.SourceText) });
 
         _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word)), Sample.OtherProjectPath).ConfigureAwait(false);
         _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
@@ -204,11 +205,44 @@ internal sealed class ResultTests
     public async Task TestClosedInContent()
         => await CheckDiscardedAsync(FakeCompiler.AnswerBytes(_ => [.. BitConverter.GetBytes(100), 0])).ConfigureAwait(false);
 
-    // There is no timeout while the result is read, and the compiler is not required to send it in a single write.
+    // The missing bytes are zeros, as in the complete result: the frame must not be completed with the zeros of the buffer.
+    [Test]
+    public async Task TestClosedBeforeTrailingZeros()
+        => await CheckDiscardedAsync(FakeCompiler.AnswerBytes(p => WithoutTrailingZeros(FakeCompiler.GetResultBytes(Sample.CreateResult(CreateDiagnostic(OtherWord)), p)))).ConfigureAwait(false);
+
+    // The compiler stops sending the result before its length is complete, without closing the pipe.
+    [Test]
+    public async Task TestTransferTimeoutInHeader()
+        => await CheckDiscardedAsync(CreateTransferTimeoutSession(), AnswerPart([0, 0])).ConfigureAwait(false);
+
+    // The compiler stops sending the result before its content is complete, without closing the pipe.
+    [Test]
+    public async Task TestTransferTimeoutInContent()
+        => await CheckDiscardedAsync(CreateTransferTimeoutSession(), AnswerPart([.. BitConverter.GetBytes(100), 0])).ConfigureAwait(false);
+
+    // The result doesn't fit in the buffer of the pipe, and is received in several parts.
+    [Test]
+    public async Task TestLargeResult()
+    {
+        TestSession Project = new();
+        string LongMessage = new('x', Constants.PipeSize * 3);
+        VerificationDiagnostic Diagnostic = CreateDiagnostic(Word) with { Message = LongMessage };
+        VerificationResult Result = Sample.CreateResult(Diagnostic);
+
+        bool IsVerified = await Project.VerifyAsync(Sample.SourceText, Result).ConfigureAwait(false);
+        ImmutableArray<VerificationError> Errors = Project.Call(Sample.SourceText);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(DataExchange.GetVerificationResultBytes(Result, truncate: false), Has.Length.GreaterThan(Constants.PipeSize * 3));
+        Assert.That(IsVerified, Is.True);
+        Assert.That(Errors.Select(p => p.Message), Is.EqualTo([LongMessage]));
+    }
+
+    // The compiler is not required to send the result in a single write, and the timeout restarts at each part.
     [Test]
     public async Task TestLateResult()
     {
-        TestSession Project = new(new TestCompilerHost { BusyTimeout = TimeSpan.FromMilliseconds(200) });
+        TestSession Project = new(new TestCompilerHost { BusyTimeout = TimeSpan.FromMilliseconds(200), TransferTimeout = TimeSpan.FromSeconds(1) });
 
         FakeCompiler Compiler = Project.StartCompiler(async (pipe, request) =>
         {
@@ -216,16 +250,18 @@ internal sealed class ResultTests
 
             await FakeCompiler.WriteNotificationAsync(pipe, Notification.Received).ConfigureAwait(false);
             await FakeCompiler.WriteNotificationAsync(pipe, Notification.Ready).ConfigureAwait(false);
-            await Task.Delay(500).ConfigureAwait(false);
-            await FakeCompiler.WriteAsync(pipe, ResultBytes[..10]).ConfigureAwait(false);
-            await Task.Delay(500).ConfigureAwait(false);
+            await Task.Delay(400).ConfigureAwait(false);
+            await FakeCompiler.WriteAsync(pipe, ResultBytes[..2]).ConfigureAwait(false);
+            await Task.Delay(400).ConfigureAwait(false);
+            await FakeCompiler.WriteAsync(pipe, ResultBytes[2..10]).ConfigureAwait(false);
+            await Task.Delay(400).ConfigureAwait(false);
             await FakeCompiler.WriteAsync(pipe, ResultBytes[10..]).ConfigureAwait(false);
         });
 
         await using (Compiler.ConfigureAwait(false))
         {
             _ = Project.Call(Sample.SourceText);
-            bool IsReading = Project.WaitForState(SessionState.GotResult);
+            bool IsReading = Project.WaitForState(SessionState.ReceivingResult);
             bool IsIdle = Project.WaitForState(SessionState.Idle);
 
             using IDisposable Scope = Assert.EnterMultipleScope();
@@ -246,9 +282,9 @@ internal sealed class ResultTests
         Assert.That(Errors, Is.Empty);
     }
 
-    // In this state, an error in changed text is not reported, but is not removed: it is reported again if the user undoes the change.
+    // In this state, as while waiting for the verification, an error in changed text is removed: it is not reported again if the user undoes the change.
     [Test]
-    public async Task TestUndoInGotResult()
+    public async Task TestUndoInReceivingResult()
     {
         const string NextText = $"{Sample.SourceText}// Comment.\n";
 
@@ -268,7 +304,7 @@ internal sealed class ResultTests
         await using (Compiler.ConfigureAwait(false))
         {
             _ = Project.Call(NextText);
-            bool IsReading = Project.WaitForState(SessionState.GotResult);
+            bool IsReading = Project.WaitForState(SessionState.ReceivingResult);
             ImmutableArray<VerificationError> EditedErrors = Project.Call(NextText.Replace(Word, "Renamed", StringComparison.Ordinal));
             ImmutableArray<VerificationError> Errors = Project.Call(NextText);
             Edited.SetResult();
@@ -276,8 +312,36 @@ internal sealed class ResultTests
             using IDisposable Scope = Assert.EnterMultipleScope();
             Assert.That(IsReading, Is.True);
             Assert.That(EditedErrors, Is.Empty);
-            Assert.That(Sample.GetTexts(Errors), Is.EqualTo([Word]));
+            Assert.That(Errors, Is.Empty);
         }
+    }
+
+    // In the Inactive state, an error in changed text is kept: it is reported again if the user undoes the change.
+    [Test]
+    public async Task TestUndoInInactive()
+    {
+        const string NextText = $"{Sample.SourceText}// Comment.\n";
+
+        TestSession Project = new();
+        TaskCompletionSource<ImmutableArray<VerificationError>> Edited = new();
+        SessionState CheckedState = SessionState.Idle;
+
+        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
+
+        Project.Host.OnNextCompilerCheck(() =>
+        {
+            CheckedState = Project.Session.State;
+            Edited.SetResult(Project.Call(NextText.Replace(Word, "Renamed", StringComparison.Ordinal)));
+        });
+
+        _ = Project.Call(NextText);
+        ImmutableArray<VerificationError> EditedErrors = await Edited.Task.WaitAsync(Sample.WaitTimeout).ConfigureAwait(false);
+        ImmutableArray<VerificationError> Errors = Project.Call(NextText);
+
+        using IDisposable Scope = Assert.EnterMultipleScope();
+        Assert.That(CheckedState, Is.EqualTo(SessionState.Inactive));
+        Assert.That(EditedErrors, Is.Empty);
+        Assert.That(Sample.GetTexts(Errors), Is.EqualTo([Word]));
     }
 
     // The text changes after the request is sent: an error in the changed text is not reported.
@@ -342,26 +406,41 @@ internal sealed class ResultTests
     private static VerificationDiagnostic CreateDiagnostic(string word)
         => Sample.CreateDiagnostic(Sample.CreateSpan(Sample.SourceText, word));
 
-    // Checks that a second verification ends in the Idle state, and that the errors of the first one are kept.
+    private static byte[] WithoutTrailingZeros(byte[] bytes)
+        => bytes.AsSpan().TrimEnd((byte)0).ToArray();
+
+    private static TestSession CreateTransferTimeoutSession()
+        => new(new TestCompilerHost { TransferTimeout = TimeSpan.FromMilliseconds(300) });
+
+    // Writes Received and Ready, then the first bytes of the result, and doesn't close the pipe.
+    private static Func<Stream, BufferBlock, Task> AnswerPart(byte[] bytes)
+        => async (pipe, _) =>
+        {
+            await FakeCompiler.WriteNotificationAsync(pipe, Notification.Received).ConfigureAwait(false);
+            await FakeCompiler.WriteAsync(pipe, [.. DataExchange.GetNotificationBytes(Notification.Ready), .. bytes]).ConfigureAwait(false);
+        };
+
     private static async Task CheckDiscardedAsync(Func<Stream, BufferBlock, Task> script)
+        => await CheckDiscardedAsync(new TestSession(), script).ConfigureAwait(false);
+
+    // Checks that a second verification ends in the Idle state, and that the errors of the first one are kept.
+    private static async Task CheckDiscardedAsync(TestSession project, Func<Stream, BufferBlock, Task> script)
     {
         const string EditedText = $"{Sample.SourceText}// Comment.\n";
 
-        TestSession Project = new();
-
-        _ = await Project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
-        FakeCompiler Compiler = Project.StartCompiler(script);
+        _ = await project.VerifyAsync(Sample.SourceText, Sample.CreateResult(CreateDiagnostic(Word))).ConfigureAwait(false);
+        FakeCompiler Compiler = project.StartCompiler(script);
 
         await using (Compiler.ConfigureAwait(false))
         {
-            _ = Project.Call(EditedText);
+            _ = project.Call(EditedText);
             bool IsDisconnected = Sample.WaitFor(() => Compiler.IsDisconnected);
-            bool IsIdle = Project.WaitForState(SessionState.Idle);
+            bool IsIdle = project.WaitForState(SessionState.Idle);
 
             using IDisposable Scope = Assert.EnterMultipleScope();
             Assert.That(IsDisconnected, Is.True);
             Assert.That(IsIdle, Is.True);
-            Assert.That(Sample.GetTexts(Project.Call(EditedText)), Is.EqualTo([Word]));
+            Assert.That(Sample.GetTexts(project.Call(EditedText)), Is.EqualTo([Word]));
         }
     }
 }

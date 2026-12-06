@@ -33,7 +33,13 @@ internal sealed class CompilerHost : ICompilerHost
     public TimeSpan BusyTimeout => TimeSpan.FromSeconds(Constants.BusyInterval * 10);
 
     /// <inheritdoc/>
+    public TimeSpan TransferTimeout => TimeSpan.FromSeconds(Constants.TransferTimeout);
+
+    /// <inheritdoc/>
     public TimeSpan RetryDelay => TimeSpan.FromMilliseconds(100);
+
+    /// <inheritdoc/>
+    public int MaxFrameSize => Constants.MaxFrameSize;
     #endregion
 
     /// <inheritdoc/>

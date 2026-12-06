@@ -23,8 +23,8 @@ internal sealed class TestSession(TestCompilerHost host)
     public AnalyzerSession Session { get; } = new(host);
     #endregion
 
-    public FakeCompiler StartCompiler(Func<Stream, BufferBlock, Task> script)
-        => new(host.GetPipeName(0), script);
+    public FakeCompiler StartCompiler(Func<Stream, BufferBlock, Task> script, bool isDataRead = true)
+        => new(host.GetPipeName(0), script, isDataRead);
 
     public ImmutableArray<VerificationError> Call(string text, string projectPath = Sample.ProjectPath)
     {

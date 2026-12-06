@@ -85,15 +85,17 @@ internal sealed partial class AnalyzerSession
     // Returns Idle or Stop. The pipe is closed before the state changes.
     private SessionState Verify(ProjectInput input)
     {
-        VerificationRequest Request = PrepareRequest(input);
+        byte[] Data = Serializer.SerializeCodeBase(CodeBaseFactory.Create(input));
         ReleaseCompilation(input);
 
-        // In this version, code bases that don't fit in a pipe are not verified.
-        if (Request.Frame.Length > Constants.PipeSize)
+        // The size is checked before the frame is created, since GetBufferBlockBytes throws for a frame larger than MaxFrameSize.
+        if ((long)Constants.RequestHeaderSize + Data.Length > host.MaxFrameSize)
         {
-            RemoveErrors(Request.Key);
+            RemoveErrors(input.Key);
             return SessionState.Idle;
         }
+
+        VerificationRequest Request = CreateRequest(input, Data);
 
         if (!host.IsCompilerRunning())
             host.StartCompiler(Request.Settings);
@@ -101,16 +103,15 @@ internal sealed partial class AnalyzerSession
         EnterState(SessionState.LookingForPipe);
         using PipeConnection? Connection = FindPipe(Request.Settings.EffectivePipeCount);
 
-        return Connection is not null && Connection.TryWrite(Request.Frame)
+        return Connection is not null
             ? Exchange(Connection, Request)
             : SessionState.Idle;
     }
 
-    private static VerificationRequest PrepareRequest(ProjectInput input)
+    private static VerificationRequest CreateRequest(ProjectInput input, byte[] data)
     {
         long CompilationId = CompilationIdProvider.GetCompilationId(input.Key.ProjectPath, input.Key.IntermediateOutputPath, ClientName);
-        byte[] Data = Serializer.SerializeCodeBase(CodeBaseFactory.Create(input));
-        byte[] Frame = DataExchange.GetBufferBlockBytes(BufferBlock.Default with { CompilationId = CompilationId, Data = Data });
+        byte[] Frame = DataExchange.GetBufferBlockBytes(BufferBlock.Default with { CompilationId = CompilationId, Data = data });
 
         return new VerificationRequest(input.Key, input.Settings, CompilationId, Frame, input.Compilation.SyntaxTrees);
     }

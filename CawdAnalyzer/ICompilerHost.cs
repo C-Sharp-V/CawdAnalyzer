@@ -3,7 +3,7 @@ namespace CSharpV.Cawd.Analyzer;
 using System;
 
 /// <summary>
-/// Provides the operations of the analyzer on the CAWD compiler process, the names of its pipes and the timeouts of the verification life cycle.
+/// Provides the operations of the analyzer on the CAWD compiler process, the names of its pipes, the timeouts of the verification life cycle and the maximum size of a request.
 /// </summary>
 internal interface ICompilerHost
 {
@@ -28,9 +28,19 @@ internal interface ICompilerHost
     TimeSpan BusyTimeout { get; }
 
     /// <summary>
+    /// Gets the time without a part of the result after which the analyzer decides that the compiler was interrupted.
+    /// </summary>
+    TimeSpan TransferTimeout { get; }
+
+    /// <summary>
     /// Gets the delay between two attempts to open a pipe, or two checks of a timeout.
     /// </summary>
     TimeSpan RetryDelay { get; }
+
+    /// <summary>
+    /// Gets the maximum size of the frame of a request, length included.
+    /// </summary>
+    int MaxFrameSize { get; }
 
     /// <summary>
     /// Checks whether the compiler is running.

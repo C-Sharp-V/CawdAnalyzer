@@ -113,7 +113,9 @@ internal sealed class ApiTests
         Assert.That(Host.PipeTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
         Assert.That(Host.CancellationTimeout, Is.EqualTo(TimeSpan.FromSeconds(10)));
         Assert.That(Host.BusyTimeout, Is.EqualTo(TimeSpan.FromSeconds(Constants.BusyInterval * 10)));
+        Assert.That(Host.TransferTimeout, Is.EqualTo(TimeSpan.FromSeconds(Constants.TransferTimeout)));
         Assert.That(Host.RetryDelay, Is.EqualTo(TimeSpan.FromMilliseconds(100)));
+        Assert.That(Host.MaxFrameSize, Is.EqualTo(Constants.MaxFrameSize));
         Assert.That(IsRunning, Is.EqualTo(CompilerLifeCycle.IsCompilerRunning()));
         Assert.That(Host.GetPipeName(3), Is.EqualTo(PipeFormat.GetPipeName(3)));
 

@@ -103,7 +103,7 @@ internal sealed partial class AnalyzerSession
         if (CurrentState == SessionState.Idle)
             CurrentState = SessionState.Active;
 
-        if (CurrentState is SessionState.Active or SessionState.LookingForPipe or SessionState.WaitingForReceived or SessionState.WaitingForVerification)
+        if (CurrentState is SessionState.Active or SessionState.LookingForPipe or SessionState.SendingRequest or SessionState.WaitingForReceived or SessionState.WaitingForVerification or SessionState.ReceivingResult)
             entry.Errors = RemoveChanged(entry.Errors, input.Compilation);
 
         Monitor.PulseAll(Lock);

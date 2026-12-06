@@ -8,13 +8,15 @@ using System.Threading.Tasks;
 using CSharpV.Cawd.Interface;
 
 // Serves one client on a real named pipe: reads its request, then runs a script that writes the answer.
+// If the data of the request is not read, only its header is, as the main thread of the compiler does until a compilation thread grabs the request.
 internal sealed class FakeCompiler : IAsyncDisposable
 {
     #region Init
-    public FakeCompiler(string pipeName, Func<Stream, BufferBlock, Task> script)
+    public FakeCompiler(string pipeName, Func<Stream, BufferBlock, Task> script, bool isDataRead)
     {
         Server = new(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, Constants.PipeSize, Constants.PipeSize);
         Script = script;
+        IsDataRead = isDataRead;
         RunTask = RunAsync();
     }
     #endregion
@@ -78,7 +80,7 @@ internal sealed class FakeCompiler : IAsyncDisposable
         using CancellationTokenSource TimeoutSource = new(Sample.WaitTimeout);
         await Server.WaitForConnectionAsync(TimeoutSource.Token).ConfigureAwait(false);
 
-        Request = await ReadRequestAsync(Server).ConfigureAwait(false);
+        Request = IsDataRead ? await ReadRequestAsync(Server).ConfigureAwait(false) : await ReadRequestHeaderAsync(Server).ConfigureAwait(false);
         IsRequestRead = true;
 
         try
@@ -122,7 +124,18 @@ internal sealed class FakeCompiler : IAsyncDisposable
         return DataExchange.ToBufferBlock(Frame);
     }
 
+    private static async Task<BufferBlock> ReadRequestHeaderAsync(Stream pipe)
+    {
+        byte[] Header = new byte[Constants.RequestHeaderSize];
+        await pipe.ReadExactlyAsync(Header).ConfigureAwait(false);
+
+        return DataExchange.TryGetRequestHeader(Header, out BufferBlock Request, out _)
+            ? Request
+            : throw new InvalidDataException("The request has an invalid header.");
+    }
+
     private readonly NamedPipeServerStream Server;
     private readonly Func<Stream, BufferBlock, Task> Script;
+    private readonly bool IsDataRead;
     private readonly Task RunTask;
 }

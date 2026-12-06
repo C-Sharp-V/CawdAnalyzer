@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using CSharpV.Cawd.Interface;
+using CSharpV.StrykerTools;
 
 /// <content>
 /// Contains the exchange with the compiler.
@@ -19,8 +20,7 @@ internal sealed partial class AnalyzerSession
         Stopwatch Watch = Stopwatch.StartNew();
         PipeConnection? Connection = TryOpenAnyPipe(pipeCount);
 
-        // Stryker disable once Equality : < and <= differ only when the elapsed time equals the timeout to the tick, which no test can arrange.
-        while (Connection is null && Watch.Elapsed < host.PipeTimeout)
+        while (Connection is null && !Watch.IsTimedOut(host.PipeTimeout))
         {
             Thread.Sleep(host.RetryDelay);
             Connection = TryOpenAnyPipe(pipeCount);
@@ -42,8 +42,40 @@ internal sealed partial class AnalyzerSession
     // Returns Idle or Stop.
     private SessionState Exchange(PipeConnection connection, VerificationRequest request)
     {
+        SessionState NextState = RequestVerification(connection, request);
+
+        if (NextState != SessionState.ReceivingResult)
+            return NextState;
+
+        EnterState(SessionState.ReceivingResult);
+
+        if (TryReceiveFrame(connection, out byte[] Frame))
+        {
+            // Stryker disable once Statement : the state differs from ReceivingResult only for activity while the result is stored, which no test can arrange.
+            EnterState(SessionState.GotResult);
+            StoreResult(Frame, request);
+        }
+
+        return SessionState.Idle;
+    }
+
+    // Returns ReceivingResult, Idle or Stop. SendingRequest and WaitingForReceived are a single wait for the cancellation, which counts from entering SendingRequest.
+    private SessionState RequestVerification(PipeConnection connection, VerificationRequest request)
+    {
+        EnterState(SessionState.SendingRequest);
+        Stopwatch Watch = Stopwatch.StartNew();
+        long InitialCount = GetActivityCount();
+
+        bool IsCanceled()
+        {
+            return Watch.IsTimedOut(host.CancellationTimeout) && GetActivityCount() > InitialCount;
+        }
+
+        if (connection.Write(request.Frame, host.RetryDelay, IsCanceled) != TransferOutcome.Complete)
+            return SessionState.Idle;
+
         EnterState(SessionState.WaitingForReceived);
-        SessionState NextState = WaitForReceived(connection);
+        SessionState NextState = WaitForReceived(connection, IsCanceled);
 
         if (NextState == SessionState.WaitingForVerification)
         {
@@ -51,26 +83,15 @@ internal sealed partial class AnalyzerSession
             NextState = WaitForReady(connection);
         }
 
-        if (NextState == SessionState.GotResult)
-        {
-            EnterState(SessionState.GotResult);
-            ReceiveResult(connection, request);
-            NextState = SessionState.Idle;
-        }
-
         return NextState;
     }
 
     // There is no timeout unless the user is active.
-    private SessionState WaitForReceived(PipeConnection connection)
+    private SessionState WaitForReceived(PipeConnection connection, Func<bool> isCanceled)
     {
-        Stopwatch Watch = Stopwatch.StartNew();
-        long InitialCount = GetActivityCount();
+        TransferOutcome Outcome = ReadNotification(connection, isCanceled, out Notification Decoded);
 
-        // Stryker disable once Equality : >= and > differ only when the elapsed time equals the timeout to the tick, which no test can arrange.
-        ReadOutcome Outcome = ReadNotification(connection, () => Watch.Elapsed >= host.CancellationTimeout && GetActivityCount() > InitialCount, out Notification Decoded);
-
-        return Outcome == ReadOutcome.Complete
+        return Outcome == TransferOutcome.Complete
             ? Decoded is Notification.Received or Notification.Busy ? SessionState.WaitingForVerification : SessionState.Stop
             : SessionState.Idle;
     }
@@ -81,31 +102,68 @@ internal sealed partial class AnalyzerSession
         while (true)
         {
             Stopwatch Watch = Stopwatch.StartNew();
+            TransferOutcome Outcome = ReadNotification(connection, () => Watch.IsTimedOut(host.BusyTimeout), out Notification Decoded);
 
-            // Stryker disable once Equality : >= and > differ only when the elapsed time equals the timeout to the tick, which no test can arrange.
-            ReadOutcome Outcome = ReadNotification(connection, () => Watch.Elapsed >= host.BusyTimeout, out Notification Decoded);
-
-            if (Outcome != ReadOutcome.Complete)
+            if (Outcome != TransferOutcome.Complete)
                 return SessionState.Idle;
 
             if (Decoded != Notification.Busy)
-                return Decoded == Notification.Ready ? SessionState.GotResult : SessionState.Stop;
+                return Decoded == Notification.Ready ? SessionState.ReceivingResult : SessionState.Stop;
         }
     }
 
     // A code that TryGetNotification doesn't know is decoded as None.
-    private ReadOutcome ReadNotification(PipeConnection connection, Func<bool> isExpired, out Notification notification)
+    private TransferOutcome ReadNotification(PipeConnection connection, Func<bool> isExpired, out Notification notification)
     {
         byte[] Buffer = new byte[NotificationSize];
-        ReadOutcome Outcome = connection.Read(Buffer, host.RetryDelay, isExpired);
+        TransferOutcome Outcome = connection.Read(Buffer, host.RetryDelay, isExpired);
         _ = DataExchange.TryGetNotification(Buffer, out notification);
 
         return Outcome;
     }
 
-    private void ReceiveResult(PipeConnection connection, VerificationRequest request)
+    // The buffer grows as the bytes arrive, rather than being allocated with the length of the frame, so that a corrupted length doesn't cause a large allocation.
+    private bool TryReceiveFrame(PipeConnection connection, out byte[] frame)
     {
-        VerificationResult Result = ReadResult(connection);
+        Stopwatch Watch = Stopwatch.StartNew();
+        frame = new byte[Constants.FrameHeaderSize];
+
+        // Stryker disable once Boolean : isRequest: true only rejects frames shorter than a request header, and no valid result is that short.
+        if (!TryReadParts(connection, frame, 0, Watch) || !DataExchange.TryGetFrameLength(frame, isRequest: false, out int Length))
+            return false;
+
+        int FrameSize = Constants.FrameHeaderSize + Length;
+
+        while (frame.Length < FrameSize)
+        {
+            int Position = frame.Length;
+            Array.Resize(ref frame, (int)Math.Min(FrameSize, Math.Max(Constants.PipeSize, 2L * Position)));
+
+            if (!TryReadParts(connection, frame, Position, Watch))
+                return false;
+        }
+
+        return true;
+    }
+
+    // Fills the buffer from a position. The timeout counts from the Ready notification, then from each part.
+    private bool TryReadParts(PipeConnection connection, byte[] buffer, int position, Stopwatch watch)
+    {
+        while (position < buffer.Length)
+        {
+            if (connection.ReadPart(buffer, position, buffer.Length - position, host.RetryDelay, () => watch.IsTimedOut(host.TransferTimeout), out int ReadCount) != TransferOutcome.Complete)
+                return false;
+
+            position += ReadCount;
+            watch.Restart();
+        }
+
+        return true;
+    }
+
+    private void StoreResult(byte[] frame, VerificationRequest request)
+    {
+        VerificationResult Result = ToVerificationResult(frame);
 
         if (Result.CompilationId != request.CompilationId)
             return;
@@ -115,21 +173,6 @@ internal sealed partial class AnalyzerSession
     }
 
     // A result that can't be read is replaced with an empty result, which has no valid compilation ID.
-    private VerificationResult ReadResult(PipeConnection connection)
-    {
-        byte[] Header = new byte[Constants.FrameHeaderSize];
-
-        // Stryker disable once Boolean : isRequest: true only rejects frames shorter than a request header, and no valid result is that short.
-        if (connection.Read(Header, host.RetryDelay, () => false) != ReadOutcome.Complete || !DataExchange.TryGetFrameLength(Header, isRequest: false, out int Length))
-            return VerificationResult.Empty;
-
-        byte[] Content = new byte[Length];
-
-        return connection.Read(Content, host.RetryDelay, () => false) == ReadOutcome.Complete
-            ? ToVerificationResult([.. Header, .. Content])
-            : VerificationResult.Empty;
-    }
-
     private static VerificationResult ToVerificationResult(byte[] frame)
     {
         try
