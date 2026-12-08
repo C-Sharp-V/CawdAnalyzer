@@ -3,6 +3,7 @@ namespace CSharpV.Cawd.Analyzer;
 using System;
 using System.Threading;
 using CSharpV.Cawd.Interface;
+using CSharpV.StrykerTools;
 
 /// <content>
 /// Contains the life cycle, executed by the worker thread.
@@ -36,16 +37,12 @@ internal sealed partial class AnalyzerSession
         {
             while (true)
             {
-                TimeSpan Remaining = host.InactivityTimeout - ActivityWatch.Elapsed;
-
                 // In the Idle state, the last input has been released.
                 if (LastInput is null)
                 {
                     _ = Monitor.Wait(Lock);
                 }
-
-                // Stryker disable once Equality : > and >= differ only when the elapsed time equals the timeout to the tick, which no test can arrange.
-                else if (Remaining > TimeSpan.Zero)
+                else if (!ActivityWatch.IsTimedOut(host.InactivityTimeout, out TimeSpan Remaining))
                 {
                     _ = Monitor.Wait(Lock, Remaining);
                 }
