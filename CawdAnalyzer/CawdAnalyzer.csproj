@@ -75,6 +75,13 @@
     </ItemGroup>
 
     <ItemGroup>
+        <!--
+            Do not update this reference unless this code must use an API that 5.3 lacks.
+            This code runs inside the host compiler and uses the host's Roslyn, so this version is the oldest compiler that can load it.
+            A 5.3 build works in every newer compiler, including 5.12 (C# 15): this code uses only Compilation, SyntaxTree, Location and AnalyzerOptions,
+            and does not read the operation tree. The analyzer package bundles this same build in each of its versioned folders (roslyn5.3, roslyn5.12, ...).
+            See C-Sharp-V/CawdCompiler#4.
+        -->
         <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.3.0" />
         <PackageReference Include="C-Sharp-V.CawdInterface-Debug" Version="1.1.1" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" />
         <PackageReference Include="C-Sharp-V.CawdInterface" Version="1.1.1" Condition="'$(Configuration)|$(Platform)'!='Debug|x64'" />
