@@ -56,7 +56,7 @@ internal sealed class PipeConnectionTests
     public void TestWriteToClosedPipe()
     {
         string Name = CreateName();
-        NamedPipeServerStream Server = CreateServer(Name);
+        using NamedPipeServerStream Server = CreateServer(Name);
         using PipeConnection? Connection = PipeConnection.TryOpen(Name);
 
         Server.Dispose();
@@ -99,7 +99,7 @@ internal sealed class PipeConnectionTests
     public void TestReadPartFromClosedPipe()
     {
         string Name = CreateName();
-        NamedPipeServerStream Server = CreateServer(Name);
+        using NamedPipeServerStream Server = CreateServer(Name);
         using PipeConnection? Connection = PipeConnection.TryOpen(Name);
         int ReadCount = -1;
 
@@ -138,7 +138,7 @@ internal sealed class PipeConnectionTests
     public void TestReadFromClosedPipe()
     {
         string Name = CreateName();
-        NamedPipeServerStream Server = CreateServer(Name);
+        using NamedPipeServerStream Server = CreateServer(Name);
         using PipeConnection? Connection = PipeConnection.TryOpen(Name);
 
         Server.Dispose();
@@ -146,6 +146,7 @@ internal sealed class PipeConnectionTests
         Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(TransferOutcome.Closed));
     }
 
+#pragma warning disable IDISP016 // Don't use disposed instance: the test checks what a read returns after the dispose.
     [Test]
     public void TestReadAfterDispose()
     {
@@ -157,6 +158,7 @@ internal sealed class PipeConnectionTests
 
         Assert.That(Connection?.Read(new byte[1], CheckInterval, () => false), Is.EqualTo(TransferOutcome.Closed));
     }
+#pragma warning restore IDISP016
 
     [Test]
     public void TestDisposeDuringRead()
