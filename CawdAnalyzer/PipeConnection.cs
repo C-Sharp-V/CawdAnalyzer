@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Threading.Tasks;
 using CSharpV.Cawd.Interface;
+using CSharpV.StrykerTools;
 
 /// <summary>
 /// Represents the client end of a pipe of the CAWD compiler.
@@ -27,7 +28,6 @@ internal sealed class PipeConnection : IDisposable
     {
         NamedPipeClientStream Pipe = new(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
 
-        // Stryker disable once Block : removing the catch block only removes the call to Dispose, which has no observable effect.
         try
         {
             Pipe.Connect(timeout: 0);
@@ -35,10 +35,11 @@ internal sealed class PipeConnection : IDisposable
         }
         catch (Exception args) when (args is TimeoutException or IOException or UnauthorizedAccessException)
         {
-            // Stryker disable once Statement : after a failed Connect, the stream holds no handle, so disposing it has no observable effect.
-            Pipe.Dispose();
-            return null;
+            // The pipe is not available.
         }
+
+        _ = Pipe.DisposeAlways();
+        return null;
     }
 
     /// <summary>
