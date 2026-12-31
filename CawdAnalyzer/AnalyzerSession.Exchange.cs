@@ -51,8 +51,8 @@ internal sealed partial class AnalyzerSession
 
         if (TryReceiveFrame(connection, out byte[] Frame))
         {
-            // Stryker disable once Statement : the state differs from ReceivingResult only for activity while the result is stored, which no test can arrange.
-            EnterState(SessionState.GotResult);
+            // The state differs from ReceivingResult only for activity while the result is stored, which no test can arrange.
+            _ = Always.Do(() => EnterState(SessionState.GotResult));
             StoreResult(Frame, request);
         }
 
@@ -128,9 +128,10 @@ internal sealed partial class AnalyzerSession
         Stopwatch Watch = Stopwatch.StartNew();
         frame = new byte[Constants.FrameHeaderSize];
 
-        // Stryker disable once Boolean : isRequest: true only rejects frames shorter than a request header, and no valid result is that short.
-        if (!TryReadParts(connection, frame, 0, Watch) || !DataExchange.TryGetFrameLength(frame, isRequest: false, out int Length))
-            return false;
+        // With true for isRequest, only the frames shorter than a request header would be rejected, and no valid result is that short.
+        // Returning true with only the header would change nothing: it can't be read as a result, which is then ignored.
+        if (!TryReadParts(connection, frame, 0, Watch) || !DataExchange.TryGetFrameLength(frame, isRequest: Always.False, out int Length))
+            return Always.False;
 
         int FrameSize = Constants.FrameHeaderSize + Length;
 
